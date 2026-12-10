@@ -251,6 +251,20 @@ button {
   background: #f7f9f8;
 }
 
+.project-picker {
+  min-width: 0;
+  max-width: min(25vw, 16rem);
+  color: var(--forest);
+  font-family: inherit;
+  text-overflow: ellipsis;
+}
+
+.project-notice {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
 .primary-button {
   border: 0;
   background: var(--forest);
@@ -503,6 +517,11 @@ button {
   white-space: nowrap;
 }
 
+.symbol-copy-wrapped > span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .symbol-copy small {
   font-size: 10px;
   color: var(--muted);
@@ -561,6 +580,8 @@ button {
 
 .segmented-control,
 .zoom-control,
+.tile-picker,
+.fit-chart,
 .completed-toggle {
   padding: 3px;
   display: flex;
@@ -568,6 +589,18 @@ button {
   border: 1px solid #ccd7d2;
   border-radius: 10px;
   background: white;
+}
+
+.tile-picker,
+.fit-chart {
+  min-height: 35px;
+  max-width: 150px;
+  padding: 0 9px;
+  color: var(--forest);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .completed-toggle {
@@ -850,7 +883,21 @@ kbd {
   }
 
   .app-header {
-    padding: 0 14px;
+    display: grid;
+    height: auto;
+    flex: none;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 10px 14px;
+  }
+
+  .header-actions {
+    gap: 8px;
+  }
+
+  .project-picker {
+    flex: 1;
+    max-width: none;
   }
 
   .brand small,

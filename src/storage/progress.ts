@@ -1,6 +1,7 @@
 export type SavedProgress = {
   version: 1
   completed: string[]
+  completedAt?: Record<string, string>
   symbolColors?: Record<string, string>
   symbolImages?: Record<string, string>
   symbolImageVersion?: 1
@@ -10,6 +11,35 @@ export type SavedProgress = {
 const DATABASE_NAME = 'stitchtracker'
 const STORE_NAME = 'pattern-progress'
 const SERVER_STORE_PATH = '/__stitchtracker/progress/'
+
+export type CompletedCells = Map<string, string | null>
+
+export function restoreCompletedCells(
+  ids: string[],
+  validIds: Set<string>,
+  timestamps?: Record<string, string>,
+): CompletedCells {
+  const completed: CompletedCells = new Map()
+  for (const id of ids) {
+    const canonicalId = validIds.has(id) ? id : id.split(':').slice(-2).join(':')
+    if (!validIds.has(canonicalId)) continue
+    const timestamp = timestamps?.[id] ?? timestamps?.[canonicalId]
+    if (typeof timestamp === 'string' && Number.isFinite(Date.parse(timestamp))) {
+      completed.set(canonicalId, new Date(timestamp).toISOString())
+    } else if (!completed.has(canonicalId)) {
+      completed.set(canonicalId, null)
+    }
+  }
+  return completed
+}
+
+export function serializeCompletedCells(cells: CompletedCells) {
+  const completedAt: Record<string, string> = Object.create(null)
+  for (const [id, timestamp] of cells) {
+    if (timestamp !== null) completedAt[id] = timestamp
+  }
+  return { completed: [...cells.keys()], completedAt }
+}
 
 async function readFromLocalServer(key: string) {
   const response = await fetch(`${SERVER_STORE_PATH}${encodeURIComponent(key)}`)

@@ -98,7 +98,7 @@ export function SymbolPanel({
                   <span className="symbol-placeholder" />
                 )}
               </span>
-              <span className="symbol-copy">
+              <span className={`symbol-copy${symbol.sample.cell ? ' symbol-copy-wrapped' : ''}`}>
                 <span>{symbol.label}</span>
                 <small>
                   {completed.toLocaleString()} / {symbol.count.toLocaleString()}

@@ -11,6 +11,7 @@ import type {
   StitchOccurrence,
   StitchSymbol,
 } from '../types'
+import { extractTiledPattern } from './tiledPattern'
 
 GlobalWorkerOptions.workerSrc = workerUrl
 
@@ -82,6 +83,10 @@ export async function extractPattern(document: PDFDocumentProxy): Promise<Patter
   })
 
   if (occurrences.length < 100) {
+    if (document.numPages > 2) {
+      const tiled = await extractTiledPattern(document)
+      if (tiled) return tiled
+    }
     throw new Error(
       'This PDF does not appear to contain individually positioned stitch symbols.',
     )
@@ -115,10 +120,15 @@ export async function extractPattern(document: PDFDocumentProxy): Promise<Patter
   return { occurrences, symbols }
 }
 
-function cellRect(
-  viewport: PageViewport,
+export function stitchCellRect(
+  viewport: Pick<PageViewport, 'scale' | 'convertToViewportPoint'>,
   occurrence: StitchOccurrence,
 ) {
+  if (occurrence.cell) {
+    const { left, top, size } = occurrence.cell
+    const [x, y] = viewport.convertToViewportPoint(left, top)
+    return { left: x, top: y, size: size * viewport.scale }
+  }
   const [originX, baselineY] = viewport.convertToViewportPoint(
     occurrence.x,
     occurrence.y,
@@ -141,7 +151,7 @@ export function extractFallbackGlyphs(
   const outputScale = canvas.width / viewport.width
 
   for (const symbol of symbols) {
-    const rect = cellRect(viewport, symbol.sample)
+    const rect = stitchCellRect(viewport, symbol.sample)
     const image = createGlyphPreview(
       canvas,
       {
@@ -159,6 +169,7 @@ export function extractFallbackGlyphs(
 function createGlyphPreview(
   source: HTMLCanvasElement,
   rect: { left: number; top: number; size: number },
+  preserveColor = false,
 ) {
   const inset = rect.size * 0.06
   const preview = window.document.createElement('canvas')
@@ -179,6 +190,7 @@ function createGlyphPreview(
     GLYPH_PREVIEW_SIZE - previewInset * 2,
     GLYPH_PREVIEW_SIZE - previewInset * 2,
   )
+  if (preserveColor) return preview.toDataURL('image/png')
 
   const pixels = context.getImageData(0, 0, GLYPH_PREVIEW_SIZE, GLYPH_PREVIEW_SIZE)
   for (let i = 0; i < pixels.data.length; i += 4) {
@@ -211,13 +223,14 @@ function createGlyphPreview(
 export async function buildHighResolutionGlyphs(
   document: PDFDocumentProxy,
   symbols: StitchSymbol[],
+  pageNumber = 1,
 ): Promise<Map<string, string>> {
-  const page = await document.getPage(1)
+  const page = await document.getPage(pageNumber)
   const viewport = page.getViewport({ scale: GLYPH_RENDER_SCALE })
   const groups = new Map<string, StitchSymbol[]>()
 
   for (const symbol of symbols) {
-    const rect = cellRect(viewport, symbol.sample)
+    const rect = stitchCellRect(viewport, symbol.sample)
     const tileX = Math.floor((rect.left + rect.size / 2) / GLYPH_TILE_SIZE)
     const tileY = Math.floor((rect.top + rect.size / 2) / GLYPH_TILE_SIZE)
     const key = `${tileX}:${tileY}`
@@ -254,12 +267,12 @@ export async function buildHighResolutionGlyphs(
     }).promise
 
     for (const symbol of group) {
-      const rect = cellRect(viewport, symbol.sample)
+      const rect = stitchCellRect(viewport, symbol.sample)
       const image = createGlyphPreview(canvas, {
         left: rect.left - left,
         top: rect.top - top,
         size: rect.size,
-      })
+      }, Boolean(symbol.sample.cell))
       if (image) images.set(symbol.key, image)
     }
 
@@ -305,7 +318,7 @@ export function extractSymbolColors(
     const samples: Array<[number, number, number]> = []
 
     for (let index = 0; index < occurrences.length && samples.length < 480; index += step) {
-      const rect = cellRect(viewport, occurrences[index])
+      const rect = stitchCellRect(viewport, occurrences[index])
       for (const [fractionX, fractionY] of samplePoints) {
         const x = Math.max(
           0,

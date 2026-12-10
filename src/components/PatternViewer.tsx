@@ -5,15 +5,19 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react'
 import type { PDFDocumentProxy, PageViewport } from 'pdfjs-dist'
-import type { StitchOccurrence } from '../types'
+import type { StitchOccurrence, WholeChart } from '../types'
+import { stitchCellRect } from '../pdf/pattern'
+import { renderWholeChart } from '../pdf/wholeChart'
 
 type PatternViewerProps = {
   document: PDFDocumentProxy
   pageNumber: number
+  wholeChart?: WholeChart
+  chartPage: boolean
   occurrences: StitchOccurrence[]
   visibleSymbols: Set<string>
   symbolColors: Map<string, string>
-  completedCells: Set<string>
+  completedCells: { has(id: string): boolean }
   activeSymbolKey: string | null
   showCompleted: boolean
   paintEnabled: boolean
@@ -30,6 +34,7 @@ type PatternViewerProps = {
 }
 
 type Point = { x: number; y: number }
+type ChartViewport = Pick<PageViewport, 'width' | 'height' | 'scale' | 'convertToViewportPoint'>
 type RenderRegion = { left: number; top: number; width: number; height: number }
 
 type PinchState = {
@@ -42,13 +47,18 @@ type PinchState = {
   frameTop: number
 }
 
-const CELL_SIZE = 4.16
 const MIN_ZOOM = 0.75
+export const MIN_WHOLE_ZOOM = 0.05
 const MAX_ZOOM = 5
 const MAX_PDF_CANVAS_PIXELS = 24_000_000
 const MAX_OVERLAY_CANVAS_PIXELS = 8_000_000
 const TILE_BUFFER = 240
 const TILE_REFRESH_MARGIN = 64
+
+function gestureScale(value: number, whole: boolean) {
+  const step = whole ? 100 : 4
+  return Math.max(whole ? MIN_WHOLE_ZOOM : MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(value * step) / step))
+}
 
 function outputScaleFor(
   width: number,
@@ -86,6 +96,8 @@ function pointerDistance(points: Point[]) {
 export function PatternViewer({
   document,
   pageNumber,
+  wholeChart,
+  chartPage,
   occurrences,
   visibleSymbols,
   symbolColors,
@@ -107,7 +119,7 @@ export function PatternViewer({
   const pinchRef = useRef<PinchState | null>(null)
   const pendingPinchZoomRef = useRef<number | null>(null)
   const zoomAnchorPointRef = useRef<Point | null>(null)
-  const viewportRef = useRef<PageViewport | null>(null)
+  const viewportRef = useRef<ChartViewport | null>(null)
   const renderRegionRef = useRef<RenderRegion | null>(null)
   const paintingRef = useRef(false)
   const paintValueRef = useRef(true)
@@ -116,13 +128,14 @@ export function PatternViewer({
   const zoomRef = useRef(zoom)
   const onZoomChangeRef = useRef(onZoomChange)
   const onPageRenderedRef = useRef(onPageRendered)
-  const [viewport, setViewport] = useState<PageViewport | null>(null)
+  const [viewport, setViewport] = useState<ChartViewport | null>(null)
   const [renderRegion, setRenderRegion] = useState<RenderRegion | null>(null)
   const [renderRevision, setRenderRevision] = useState(0)
   const [rendering, setRendering] = useState(true)
-  const useTiling = lowPerformance && pageNumber === 1
+  const [renderError, setRenderError] = useState(false)
+  const useTiling = Boolean(wholeChart) || (lowPerformance && chartPage)
 
-  function visibleRegion(nextViewport: PageViewport, buffer: number): RenderRegion {
+  function visibleRegion(nextViewport: ChartViewport, buffer: number): RenderRegion {
     const frame = overlayCanvasRef.current?.closest('.viewer-frame') as HTMLElement | null
     const surface = pageSurfaceRef.current
     if (!frame || !surface) {
@@ -160,17 +173,26 @@ export function PatternViewer({
   }, [onPageRendered, onZoomChange, zoom])
 
   useEffect(() => {
-    let cancelled = false
+    const controller = new AbortController()
+    const { signal } = controller
     let renderTask: { cancel: () => void; promise: Promise<void> } | null = null
 
     async function renderPage() {
       setRendering(true)
-      const page = await document.getPage(pageNumber)
-      if (cancelled) return
+      setRenderError(false)
+      const page = wholeChart ? null : await document.getPage(pageNumber)
+      if (signal.aborted) return
 
-      const nextViewport = page.getViewport({ scale: zoom })
+      const pdfViewport = page?.getViewport({ scale: zoom })
+      const nextViewport: ChartViewport | undefined = wholeChart ? {
+        width: wholeChart.width * zoom,
+        height: wholeChart.height * zoom,
+        scale: zoom,
+        convertToViewportPoint: (x, y) => [x * zoom, -y * zoom],
+      } : pdfViewport
+      if (!nextViewport) return
       const nextRegion = useTiling
-        ? visibleRegion(nextViewport, TILE_BUFFER)
+        ? visibleRegion(nextViewport, lowPerformance ? TILE_BUFFER : TILE_BUFFER * 2)
         : { left: 0, top: 0, width: nextViewport.width, height: nextViewport.height }
       const canvas = baseCanvasRef.current
       if (!canvas) return
@@ -186,6 +208,13 @@ export function PatternViewer({
           }
         : null
       zoomAnchorPointRef.current = null
+      const surface = pageSurfaceRef.current
+      const oldBounds = wholeChart && surface?.getBoundingClientRect()
+      const frameBounds = wholeChart && frame?.getBoundingClientRect()
+      const chartAnchor = anchor && oldBounds && frameBounds ? {
+        x: frameBounds.left + anchor.x - oldBounds.left,
+        y: frameBounds.top + anchor.y - oldBounds.top,
+      } : null
       const context = canvas.getContext('2d', { alpha: false })
       if (!context) return
 
@@ -200,30 +229,26 @@ export function PatternViewer({
       canvas.style.width = `${nextRegion.width}px`
       canvas.style.height = `${nextRegion.height}px`
 
-      renderTask = page.render({
-        canvas,
-        canvasContext: context,
-        viewport: nextViewport,
-        transform: [
-          outputScale,
-          0,
-          0,
-          outputScale,
-          -nextRegion.left * outputScale,
-          -nextRegion.top * outputScale,
-        ],
-      })
-
-      try {
+      if (wholeChart) {
+        await renderWholeChart(document, wholeChart, context, nextRegion, zoom, outputScale, signal)
+      } else if (page && pdfViewport) {
+        renderTask = page.render({
+          canvas,
+          canvasContext: context,
+          viewport: pdfViewport,
+          transform: [
+            outputScale,
+            0,
+            0,
+            outputScale,
+            -nextRegion.left * outputScale,
+            -nextRegion.top * outputScale,
+          ],
+        })
         await renderTask.promise
-      } catch (reason) {
-        if (cancelled || (reason instanceof Error && reason.name === 'RenderingCancelledException')) {
-          return
-        }
-        throw reason
       }
-      if (!cancelled) {
-        if (!useTiling) onPageRenderedRef.current(pageNumber, canvas, nextViewport)
+      if (!signal.aborted) {
+        if (!useTiling && pdfViewport) onPageRenderedRef.current(pageNumber, canvas, pdfViewport)
         viewportRef.current = nextViewport
         renderRegionRef.current = nextRegion
         setRenderRegion(nextRegion)
@@ -232,6 +257,13 @@ export function PatternViewer({
         if (frame && anchor && anchor.scale !== nextViewport.scale) {
           const scale = nextViewport.scale / anchor.scale
           window.requestAnimationFrame(() => {
+            if (signal.aborted) return
+            if (chartAnchor && surface && frameBounds) {
+              const bounds = surface.getBoundingClientRect()
+              frame.scrollLeft += bounds.left - frameBounds.left + chartAnchor.x * scale - anchor.x
+              frame.scrollTop += bounds.top - frameBounds.top + chartAnchor.y * scale - anchor.y
+              return
+            }
             frame.scrollLeft = (anchor.scrollLeft + anchor.x) * scale - anchor.x
             frame.scrollTop = (anchor.scrollTop + anchor.y) * scale - anchor.y
           })
@@ -239,12 +271,16 @@ export function PatternViewer({
       }
     }
 
-    void renderPage()
+    void renderPage().catch(() => {
+      if (signal.aborted) return
+      setRenderError(true)
+      setRendering(false)
+    })
     return () => {
-      cancelled = true
+      controller.abort()
       renderTask?.cancel()
     }
-  }, [document, pageNumber, renderRevision, useTiling, zoom])
+  }, [document, lowPerformance, pageNumber, renderRevision, useTiling, wholeChart, zoom])
 
   useEffect(() => {
     const canvas = overlayCanvasRef.current
@@ -286,10 +322,7 @@ export function PatternViewer({
       event.preventDefault()
       if (!gestureStart) beginNativeGesture(event)
       if (!gestureStart) return
-      const nextZoom = Math.max(
-        MIN_ZOOM,
-        Math.min(MAX_ZOOM, Math.round((gestureStart.zoom * (event.scale ?? 1)) * 4) / 4),
-      )
+      const nextZoom = gestureScale(gestureStart.zoom * (event.scale ?? 1), Boolean(wholeChart))
       gestureZoom = nextZoom
       zoomAnchorPointRef.current = {
         x: gestureStart.clientX - gestureStart.frameLeft,
@@ -301,10 +334,9 @@ export function PatternViewer({
       if (!event.ctrlKey) return
       event.preventDefault()
       const previousZoom = wheelZoom ?? zoomRef.current
-      const nextZoom = Math.max(
-        MIN_ZOOM,
-        Math.min(MAX_ZOOM, previousZoom + (event.deltaY < 0 ? 0.25 : -0.25)),
-      )
+      const nextZoom = gestureScale(wholeChart
+        ? previousZoom * (event.deltaY < 0 ? 1.25 : 0.8)
+        : previousZoom + (event.deltaY < 0 ? 0.25 : -0.25), Boolean(wholeChart))
       if (nextZoom === previousZoom) return
       wheelZoom = nextZoom
       const point = framePoint(event.clientX, event.clientY)
@@ -348,18 +380,10 @@ export function PatternViewer({
       frame.removeEventListener('wheel', handleTrackpadPinch)
       window.clearTimeout(wheelTimer)
     }
-  }, [])
+  }, [wholeChart])
 
   function getCellRect(occurrence: StitchOccurrence) {
-    if (!viewport) return null
-    const [originX, baselineY] = viewport.convertToViewportPoint(occurrence.x, occurrence.y)
-    const cellSize = CELL_SIZE * viewport.scale
-    const glyphWidth = occurrence.width * viewport.scale
-    return {
-      left: originX - Math.max(0, (cellSize - glyphWidth) / 2),
-      top: baselineY - cellSize / 2,
-      size: cellSize,
-    }
+    return viewport ? stitchCellRect(viewport, occurrence) : null
   }
 
   function getLocalCellRect(occurrence: StitchOccurrence) {
@@ -374,16 +398,11 @@ export function PatternViewer({
   useEffect(() => {
     const canvas = overlayCanvasRef.current
     const frame = canvas?.closest('.viewer-frame') as HTMLElement | null
-    if (!canvas || !frame || !viewport) return
+    if (!canvas || !frame || !viewport || !chartPage) return
     let reportTimer = 0
 
     const reportVisibleSymbols = () => {
       reportTimer = 0
-      if (pageNumber !== 1) {
-        onVisibleSymbolsChange(new Set(occurrences.map((occurrence) => occurrence.key)))
-        return
-      }
-
       const frameBounds = frame.getBoundingClientRect()
       const surfaceBounds = pageSurfaceRef.current?.getBoundingClientRect()
       if (!surfaceBounds) return
@@ -443,7 +462,7 @@ export function PatternViewer({
       resizeObserver.disconnect()
       window.clearTimeout(reportTimer)
     }
-  }, [occurrences, onVisibleSymbolsChange, pageNumber, useTiling, viewport])
+  }, [chartPage, occurrences, onVisibleSymbolsChange, useTiling, viewport])
 
   useEffect(() => {
     const canvas = overlayCanvasRef.current
@@ -469,7 +488,7 @@ export function PatternViewer({
     context.setTransform(outputScale, 0, 0, outputScale, 0, 0)
     context.clearRect(0, 0, region.width, region.height)
 
-    if (pageNumber !== 1) return
+    if (!chartPage) return
     for (const occurrence of occurrences) {
       const rect = getLocalCellRect(occurrence)
       if (!rect) continue
@@ -499,7 +518,7 @@ export function PatternViewer({
         }
       }
     }
-  }, [completedCells, occurrences, pageNumber, renderRegion, showCompleted, symbolColors, viewport, visibleSymbols])
+  }, [chartPage, completedCells, occurrences, renderRegion, showCompleted, symbolColors, viewport, visibleSymbols])
 
   function canvasPoint(event: ReactPointerEvent<HTMLCanvasElement>): Point {
     const bounds = event.currentTarget.getBoundingClientRect()
@@ -511,14 +530,13 @@ export function PatternViewer({
   }
 
   function paintBetween(start: Point, end: Point) {
-    if (!viewport || !activeSymbolKey || pageNumber !== 1) return
-    const threshold = (CELL_SIZE * viewport.scale) / 2
+    if (!viewport || !activeSymbolKey || !chartPage) return
     for (const occurrence of occurrences) {
       if (occurrence.key !== activeSymbolKey || paintedCellsRef.current.has(occurrence.id)) continue
       const rect = getCellRect(occurrence)
       if (!rect) continue
       const center = { x: rect.left + rect.size / 2, y: rect.top + rect.size / 2 }
-      if (distanceToSegment(center, start, end) <= threshold) {
+      if (distanceToSegment(center, start, end) <= rect.size / 2) {
         paintedCellsRef.current.add(occurrence.id)
         onPaintCell(occurrence.id, paintValueRef.current)
       }
@@ -560,7 +578,7 @@ export function PatternViewer({
       if (touchesRef.current.size > 1) return
     }
 
-    if (!paintEnabled || !activeSymbolKey || pageNumber !== 1) return
+    if (!paintEnabled || !activeSymbolKey || !chartPage || rendering || renderError) return
     const hit = occurrences.find((occurrence) => {
       if (occurrence.key !== activeSymbolKey) return false
       const rect = getCellRect(occurrence)
@@ -589,10 +607,7 @@ export function PatternViewer({
         const points = Array.from(touchesRef.current.values())
         const currentMidpoint = midpoint(points)
         const ratio = pointerDistance(points) / pinchRef.current.distance
-        const nextZoom = Math.max(
-          MIN_ZOOM,
-          Math.min(MAX_ZOOM, Math.round((pinchRef.current.zoom * ratio) * 4) / 4),
-        )
+        const nextZoom = gestureScale(pinchRef.current.zoom * ratio, Boolean(wholeChart))
         const frame = event.currentTarget.closest('.viewer-frame') as HTMLElement | null
         if (frame) {
           zoomAnchorPointRef.current = {
@@ -647,11 +662,11 @@ export function PatternViewer({
             ? { left: renderRegion.left, top: renderRegion.top }
             : undefined}
         >
-          <canvas ref={baseCanvasRef} aria-label={`Pattern page ${pageNumber}`} />
+          <canvas ref={baseCanvasRef} aria-label={wholeChart ? 'Whole chart' : `Pattern page ${pageNumber}`} />
           <canvas
             ref={overlayCanvasRef}
-            className={`overlay-canvas${paintEnabled && activeSymbolKey ? ' paint-enabled' : ''}`}
-            aria-label={paintEnabled ? 'Paint completed stitches' : 'Pattern highlights'}
+            className={`overlay-canvas${chartPage && paintEnabled && activeSymbolKey ? ' paint-enabled' : ''}`}
+            aria-label={chartPage && paintEnabled ? 'Paint completed stitches' : 'Pattern highlights'}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerEnd}
@@ -664,6 +679,7 @@ export function PatternViewer({
           <span className="spinner" /> Rendering pattern
         </div>
       )}
+      {renderError && <div className="rendering-badge" role="alert">Could not render this view.</div>}
     </div>
   )
 }

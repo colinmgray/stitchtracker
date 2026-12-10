@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
+import { restoreCompletedCells, serializeCompletedCells, type CompletedCells } from '../storage/progress'
 
 type TransferDialogProps = {
   patternName: string
   patternKey: string
-  completedCells: Set<string>
+  completedCells: CompletedCells
   symbolColors: Map<string, string>
   symbolImages: Map<string, string>
   symbolImageVersion: 0 | 1
@@ -11,7 +12,7 @@ type TransferDialogProps = {
   validSymbolKeys: Set<string>
   totalStitches: number
   onImport: (
-    completed: Set<string>,
+    completed: CompletedCells,
     symbolColors: Map<string, string>,
     symbolImages: Map<string, string>,
     symbolImageVersion: 0 | 1,
@@ -26,6 +27,7 @@ type TransferPayload = {
   patternName: string
   totalStitches: number
   completed: string[]
+  completedAt?: Record<string, string>
   symbolColors?: Record<string, string>
   symbolImages?: Record<string, string>
   symbolImageVersion?: 1
@@ -48,6 +50,12 @@ function isTransferPayload(value: unknown): value is TransferPayload {
     typeof payload.patternKey === 'string' &&
     Array.isArray(payload.completed) &&
     payload.completed.every((id) => typeof id === 'string') &&
+    (payload.completedAt === undefined || (
+      typeof payload.completedAt === 'object' &&
+      payload.completedAt !== null &&
+      !Array.isArray(payload.completedAt) &&
+      Object.values(payload.completedAt).every((timestamp) => typeof timestamp === 'string')
+    )) &&
     (payload.symbolColors === undefined || (
       typeof payload.symbolColors === 'object' &&
       payload.symbolColors !== null &&
@@ -96,7 +104,7 @@ export function TransferDialog({
       patternKey,
       patternName,
       totalStitches,
-      completed: Array.from(completedCells),
+      ...serializeCompletedCells(completedCells),
       symbolColors: Object.fromEntries(symbolColors),
       symbolImages: Object.fromEntries(symbolImages),
       symbolImageVersion: symbolImageVersion || undefined,
@@ -149,11 +157,7 @@ export function TransferDialog({
       if (payload.patternKey !== patternKey) {
         throw new Error('This progress file belongs to a different PDF pattern.')
       }
-      const imported = new Set(
-        payload.completed
-          .map((id) => id.split(':').slice(-2).join(':'))
-          .filter((id) => validCellIds.has(id)),
-      )
+      const imported = restoreCompletedCells(payload.completed, validCellIds, payload.completedAt)
       const importedColors = new Map(
         Object.entries(payload.symbolColors ?? {})
           .filter(([key, color]) => (

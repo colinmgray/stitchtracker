@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { PDFDocumentProxy, PageViewport } from 'pdfjs-dist'
-import { PatternViewer } from './components/PatternViewer'
+import { MIN_WHOLE_ZOOM, PatternViewer } from './components/PatternViewer'
 import { SymbolPanel } from './components/SymbolPanel'
 import { TransferDialog } from './components/TransferDialog'
 import {
@@ -11,26 +11,41 @@ import {
   loadBundledPattern,
   loadUploadedPattern,
 } from './pdf/pattern'
-import type { PatternData, PatternSource } from './types'
-import { loadProgress, saveProgress } from './storage/progress'
+import type { PatternData, PatternSource, StitchOccurrence } from './types'
+import {
+  loadProgress, restoreCompletedCells, saveProgress, serializeCompletedCells, type CompletedCells,
+} from './storage/progress'
+import { loadProjects, saveProject, type SavedProject } from './storage/projects'
 
 type LoadState = 'loading' | 'ready' | 'error'
 type SaveState = 'saved' | 'saving' | 'error'
 
 const EMPTY_PATTERN: PatternData = { occurrences: [], symbols: [] }
+const NO_STITCHES: StitchOccurrence[] = []
+const WHOLE_CHART_PAGE = 0
+const DEFAULT_ZOOM = 1.25
+const BUNDLED_PROJECT = 'bundled'
 
 export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const viewerFrameRef = useRef<HTMLDivElement>(null)
   const sourceDocumentRef = useRef<PDFDocumentProxy | null>(null)
+  const bundledProgressKeyRef = useRef('')
+  const ingestionRef = useRef(0)
+  const pendingSaveRef = useRef<(() => void) | null>(null)
+  const saveQueueRef = useRef(Promise.resolve())
   const symbolImagesBuiltRef = useRef(false)
   const symbolColorsBuiltRef = useRef(false)
   const [source, setSource] = useState<PatternSource | null>(null)
+  const [projects, setProjects] = useState<Map<string, SavedProject>>(new Map())
+  const [projectId, setProjectId] = useState(BUNDLED_PROJECT)
+  const [projectNotice, setProjectNotice] = useState('')
   const [pattern, setPattern] = useState<PatternData>(EMPTY_PATTERN)
   const [loadState, setLoadState] = useState<LoadState>('loading')
   const [error, setError] = useState('')
   const [visibleSymbols, setVisibleSymbols] = useState<Set<string>>(new Set())
   const [activeSymbolKey, setActiveSymbolKey] = useState<string | null>(null)
-  const [completedCells, setCompletedCells] = useState<Set<string>>(new Set())
+  const [completedCells, setCompletedCells] = useState<CompletedCells>(new Map())
   const [progressStorageKey, setProgressStorageKey] = useState('')
   const [saveState, setSaveState] = useState<SaveState>('saved')
   const [paintEnabled, setPaintEnabled] = useState(true)
@@ -41,38 +56,68 @@ export default function App() {
   const [symbolColors, setSymbolColors] = useState<Map<string, string>>(new Map())
   const [symbolsInView, setSymbolsInView] = useState<Set<string>>(new Set())
   const [pageNumber, setPageNumber] = useState(1)
-  const [zoom, setZoom] = useState(1.25)
+  const [zoom, setZoom] = useState(DEFAULT_ZOOM)
   const [transferOpen, setTransferOpen] = useState(false)
 
-  async function ingest(nextSource: Promise<PatternSource>) {
+  async function ingest(nextSource: Promise<PatternSource>, file?: File, savedProject?: SavedProject) {
+    const ingestion = ++ingestionRef.current
+    pendingSaveRef.current?.()
+    setTransferOpen(false)
     setLoadState('loading')
     setError('')
+    setProjectNotice('')
+    let loaded: PatternSource | undefined
     try {
-      const loaded = await nextSource
+      loaded = await nextSource
       const extracted = await extractPattern(loaded.document)
       const fingerprint = loaded.document.fingerprints?.[0] ?? loaded.name
       const storageKey = `stitchtracker:progress:${fingerprint}`
+      const bundled = loaded.bundled || storageKey === bundledProgressKeyRef.current
+      if (loaded.bundled) bundledProgressKeyRef.current = storageKey
+      const nextProjectId = bundled ? BUNDLED_PROJECT : storageKey
       const validIds = new Set(extracted.occurrences.map((item) => item.id))
       const validSymbolKeys = new Set(extracted.symbols.map((symbol) => symbol.key))
-      let savedCells = new Set<string>()
+      await saveQueueRef.current
       const saved = await loadProgress(storageKey)
-      savedCells = new Set(
-        (saved?.completed ?? [])
-          .map((id) => id.split(':').slice(-2).join(':'))
-          .filter((id) => validIds.has(id)),
-      )
+      if (ingestion !== ingestionRef.current) return
+      let name = bundled ? 'Birds on a branch' : savedProject?.name ?? loaded.name
+      if (!bundled && file && extracted.tiled) {
+        const metadata = await loaded.document.getMetadata().catch(() => null)
+        const title = (metadata?.info as { Title?: unknown } | undefined)?.Title
+        if (typeof title === 'string' && title.trim()) name = title.trim()
+      }
+      if (ingestion !== ingestionRef.current) return
+      if (file && !bundled) {
+        const project = { id: nextProjectId, name, file }
+        let notice = ''
+        try {
+          await saveProject(project)
+        } catch {
+          notice = 'This browser could only keep this PDF until you close or refresh the page.'
+        }
+        setProjects((current) => new Map(current).set(project.id, project))
+        if (ingestion !== ingestionRef.current) return
+        setProjectNotice(notice)
+      }
+      const savedCells = restoreCompletedCells(saved?.completed ?? [], validIds, saved?.completedAt)
       const savedColors = new Map(
         Object.entries(saved?.symbolColors ?? {})
           .filter(([key, color]) => validSymbolKeys.has(key) && /^#[0-9a-f]{6}$/i.test(color)),
       )
+      for (const symbol of extracted.symbols) {
+        if (symbol.color) savedColors.set(symbol.key, symbol.color)
+      }
       const savedImages = new Map(
         Object.entries(saved?.symbolImages ?? {})
           .filter(([key, image]) => (
             validSymbolKeys.has(key) && image.startsWith('data:image/png;base64,')
           )),
       )
+      const previousDocument = sourceDocumentRef.current
       sourceDocumentRef.current = loaded.document
-      setSource(loaded)
+      setSource({ ...loaded, name, bundled })
+      setProjectId(nextProjectId)
+      if (previousDocument) void previousDocument.loadingTask.destroy().catch(() => {})
       setPattern(extracted)
       setVisibleSymbols(new Set())
       setActiveSymbolKey(null)
@@ -88,35 +133,58 @@ export default function App() {
       setSymbolImageVersion(savedImageVersion)
       setSymbolColors(savedColors)
       setSymbolsInView(new Set(extracted.symbols.map((symbol) => symbol.key)))
-      setPageNumber(1)
+      setPageNumber(extracted.tiled ? WHOLE_CHART_PAGE : 1)
+      setZoom(DEFAULT_ZOOM)
       setLoadState('ready')
     } catch (reason) {
+      if (ingestion !== ingestionRef.current) return
       const message = reason instanceof Error ? reason.message : 'The pattern could not be opened.'
       setError(message)
       setLoadState('error')
+    } finally {
+      if (loaded && loaded.document !== sourceDocumentRef.current) {
+        void loaded.document.loadingTask.destroy().catch(() => {})
+      }
     }
   }
 
   useEffect(() => {
     void ingest(loadBundledPattern())
+    let active = true
+    void loadProjects().then((saved) => {
+      if (active) setProjects((current) => new Map([
+        ...saved.map((project) => [project.id, project] as const),
+        ...current,
+      ]))
+    }).catch(() => {})
+    return () => { active = false }
   }, [])
 
   useEffect(() => {
     if (!progressStorageKey || loadState !== 'ready') return
     setSaveState('saving')
-    const timer = window.setTimeout(() => {
-      void saveProgress(progressStorageKey, {
+    let active = true
+    const save = () => {
+      pendingSaveRef.current = null
+      saveQueueRef.current = saveQueueRef.current
+        .then(() => saveProgress(progressStorageKey, {
           version: 1,
-          completed: Array.from(completedCells),
+          ...serializeCompletedCells(completedCells),
           symbolColors: Object.fromEntries(symbolColors),
           symbolImages: Object.fromEntries(symbolImages),
           symbolImageVersion: symbolImageVersion || undefined,
           updatedAt: new Date().toISOString(),
-        })
-        .then(() => setSaveState('saved'))
-        .catch(() => setSaveState('error'))
-    }, 250)
-    return () => window.clearTimeout(timer)
+        }))
+        .then(() => { if (active) setSaveState('saved') })
+        .catch(() => { if (active) setSaveState('error') })
+    }
+    pendingSaveRef.current = save
+    const timer = window.setTimeout(save, 250)
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+      if (pendingSaveRef.current === save) pendingSaveRef.current = null
+    }
   }, [
     completedCells,
     loadState,
@@ -126,10 +194,35 @@ export default function App() {
     symbolImageVersion,
   ])
 
+  useEffect(() => {
+    if (!source || !pattern.tiled || symbolImagesBuiltRef.current) return
+    const { document } = source
+    symbolImagesBuiltRef.current = true
+    void buildHighResolutionGlyphs(document, pattern.symbols, pattern.tiled.legendPage)
+      .then((images) => {
+        if (sourceDocumentRef.current !== document) return
+        setSymbolImages(images)
+        setSymbolImageVersion(1)
+      })
+      .catch(() => {
+        if (sourceDocumentRef.current === document) symbolImagesBuiltRef.current = false
+      })
+  }, [pattern, source])
+
   async function handleUpload(file: File | undefined) {
     if (!file) return
-    await ingest(loadUploadedPattern(file))
+    await ingest(loadUploadedPattern(file), file)
     if (fileInputRef.current) fileInputRef.current.value = ''
+  }
+
+  function chooseProject(id: string) {
+    if (id === projectId && loadState === 'ready') return
+    if (id === BUNDLED_PROJECT) {
+      void ingest(loadBundledPattern())
+      return
+    }
+    const project = projects.get(id)
+    if (project) void ingest(loadUploadedPattern(project.file), undefined, project)
   }
 
   function toggleSymbol(key: string) {
@@ -159,7 +252,13 @@ export default function App() {
   }, [completedCells, pattern.occurrences])
 
   const activeSymbol = pattern.symbols.find((symbol) => symbol.key === activeSymbolKey)
-  const paletteSymbols = pattern.symbols.filter((symbol) => symbolsInView.has(symbol.key))
+  const wholeChart = pageNumber === WHOLE_CHART_PAGE ? pattern.tiled?.whole : undefined
+  const pageOccurrences = wholeChart ? pattern.occurrences : pattern.tiled?.tiles.get(pageNumber) ?? (
+    !pattern.tiled && pageNumber === 1 ? pattern.occurrences : undefined
+  )
+  const paletteSymbols = pageOccurrences
+    ? pattern.symbols.filter((symbol) => symbolsInView.has(symbol.key))
+    : pattern.symbols
   const selectedStitchCount = pattern.symbols
     .filter((symbol) => visibleSymbols.has(symbol.key))
     .reduce((total, symbol) => total + symbol.count, 0)
@@ -168,10 +267,11 @@ export default function App() {
     : 0
 
   function paintCell(id: string, completed: boolean) {
+    const timestamp = completed ? new Date().toISOString() : null
     setCompletedCells((current) => {
       if (current.has(id) === completed) return current
-      const next = new Set(current)
-      if (completed) next.add(id)
+      const next = new Map(current)
+      if (completed) next.set(id, timestamp)
       else next.delete(id)
       return next
     })
@@ -181,6 +281,28 @@ export default function App() {
     setVisibleSymbols(new Set())
     setActiveSymbolKey(null)
   }
+
+  function selectTilePage(nextPage: number) {
+    const stitches = nextPage === WHOLE_CHART_PAGE
+      ? pattern.occurrences
+      : pattern.tiled?.tiles.get(nextPage) ?? NO_STITCHES
+    setSymbolsInView(new Set(stitches.map(({ key }) => key)))
+    viewerFrameRef.current?.scrollTo(0, 0)
+    if (wholeChart) setZoom(DEFAULT_ZOOM)
+    setPageNumber(nextPage)
+  }
+
+  const fitChart = useCallback(() => {
+    const frame = viewerFrameRef.current
+    if (!frame || !wholeChart) return
+    const { paddingLeft, paddingRight, paddingTop, paddingBottom } = getComputedStyle(frame)
+    const width = frame.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight)
+    const height = frame.clientHeight - parseFloat(paddingTop) - parseFloat(paddingBottom)
+    const scale = Math.min(width / wholeChart.width, height / wholeChart.height, DEFAULT_ZOOM)
+    setZoom(Math.max(MIN_WHOLE_ZOOM, scale))
+  }, [wholeChart])
+
+  useLayoutEffect(fitChart, [fitChart])
 
   const updateSymbolsInView = useCallback((next: Set<string>) => {
     setSymbolsInView((current) => {
@@ -196,6 +318,7 @@ export default function App() {
     canvas: HTMLCanvasElement,
     viewport: PageViewport,
   ) => {
+    if (pattern.tiled) return
     if (renderedPageNumber === 1 && !symbolImagesBuiltRef.current) {
       symbolImagesBuiltRef.current = true
       const fallbackImages = extractFallbackGlyphs(canvas, viewport, pattern.symbols)
@@ -211,7 +334,7 @@ export default function App() {
                 ...highResolutionImages,
               ]))
               setSymbolImageVersion(1)
-            })
+            }).catch(() => {})
         }, 0)
       }
     }
@@ -241,6 +364,17 @@ export default function App() {
           <span className="privacy-note">
             <span className="privacy-dot" /> Stays on this device
           </span>
+          <select
+            className="secondary-button project-picker"
+            aria-label="Project"
+            value={loadState === 'error' ? '' : projectId}
+            disabled={loadState === 'loading'}
+            onChange={(event) => chooseProject(event.target.value)}
+          >
+            {loadState === 'error' && <option value="" disabled>Choose a project</option>}
+            <option value={BUNDLED_PROJECT}>Birds on a branch</option>
+            {[...projects.values()].map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+          </select>
           <input
             ref={fileInputRef}
             type="file"
@@ -252,6 +386,7 @@ export default function App() {
             className="secondary-button transfer-button"
             type="button"
             onClick={() => setTransferOpen(true)}
+            disabled={loadState !== 'ready'}
           >
             Transfer progress
           </button>
@@ -259,8 +394,9 @@ export default function App() {
             className="secondary-button"
             type="button"
             onClick={() => fileInputRef.current?.click()}
+            disabled={loadState === 'loading'}
           >
-            Open another PDF
+            Add PDF
           </button>
         </div>
       </header>
@@ -312,6 +448,7 @@ export default function App() {
                   {pattern.occurrences.length.toLocaleString()} stitches ·{' '}
                   {pattern.symbols.length} colors
                 </span>
+                {projectNotice && <p role="status" className="project-notice">{projectNotice}</p>}
               </div>
 
               <div className="toolbar-controls">
@@ -351,29 +488,52 @@ export default function App() {
                   Low performance
                 </button>
 
-                <div className="segmented-control" aria-label="Pattern view">
-                  <button
-                    type="button"
-                    className={pageNumber === 1 ? 'active' : ''}
-                    onClick={() => setPageNumber(1)}
+                {pattern.tiled ? (
+                  <select
+                    className="tile-picker"
+                    aria-label="Chart tile"
+                    value={pageNumber}
+                    onChange={(event) => selectTilePage(Number(event.target.value))}
                   >
-                    Pattern
-                  </button>
-                  <button
-                    type="button"
-                    className={pageNumber === 2 ? 'active' : ''}
-                    onClick={() => setPageNumber(2)}
-                    disabled={source.document.numPages < 2}
-                  >
-                    Color chart
-                  </button>
-                </div>
+                    <option value={WHOLE_CHART_PAGE}>Whole chart</option>
+                    <optgroup label="Chart tiles">
+                      {[...pattern.tiled.tiles.keys()].map((page, index) => (
+                        <option key={page} value={page}>Tile {index + 1} of {pattern.tiled?.tiles.size}</option>
+                      ))}
+                    </optgroup>
+                    <optgroup label="Reference pages">
+                      {pattern.tiled.referencePages.map(({ page, label }) => (
+                        <option key={page} value={page}>{label}</option>
+                      ))}
+                    </optgroup>
+                  </select>
+                ) : (
+                  <div className="segmented-control" aria-label="Pattern view">
+                    <button
+                      type="button"
+                      className={pageNumber === 1 ? 'active' : ''}
+                      onClick={() => setPageNumber(1)}
+                    >
+                      Pattern
+                    </button>
+                    <button
+                      type="button"
+                      className={pageNumber === 2 ? 'active' : ''}
+                      onClick={() => setPageNumber(2)}
+                      disabled={source.document.numPages < 2}
+                    >
+                      Color chart
+                    </button>
+                  </div>
+                )}
 
                 <div className="zoom-control" aria-label="Zoom controls">
                   <button
                     type="button"
                     aria-label="Zoom out"
-                    onClick={() => setZoom((value) => Math.max(0.75, value - 0.25))}
+                    onClick={() => setZoom((value) => wholeChart
+                      ? Math.max(MIN_WHOLE_ZOOM, value * 0.8)
+                      : Math.max(0.75, value - 0.25))}
                   >
                     −
                   </button>
@@ -381,19 +541,25 @@ export default function App() {
                   <button
                     type="button"
                     aria-label="Zoom in"
-                    onClick={() => setZoom((value) => Math.min(5, value + 0.25))}
+                    onClick={() => setZoom((value) => Math.min(5, wholeChart ? value * 1.25 : value + 0.25))}
                   >
                     +
                   </button>
                 </div>
+                {wholeChart && (
+                  <button className="fit-chart" type="button" onClick={fitChart}>Fit chart</button>
+                )}
               </div>
             </div>
 
-            <div className="viewer-frame">
+            <div className="viewer-frame" ref={viewerFrameRef}>
               <PatternViewer
-                document={source.document as PDFDocumentProxy}
+                key={pattern.tiled ? pageNumber : undefined}
+                document={source.document}
                 pageNumber={pageNumber}
-                occurrences={pattern.occurrences}
+                wholeChart={wholeChart}
+                chartPage={Boolean(pageOccurrences)}
+                occurrences={pageOccurrences ?? NO_STITCHES}
                 visibleSymbols={visibleSymbols}
                 symbolColors={symbolColors}
                 completedCells={completedCells}
